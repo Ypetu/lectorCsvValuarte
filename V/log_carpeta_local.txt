@@ -1,0 +1,194 @@
+// server.js
+import express from 'express';
+import multer from 'multer';
+import csvParser from 'csv-parser';
+import fs from 'fs';
+import path from 'path';
+import ExcelJS from 'exceljs';
+import archiver from 'archiver';
+import fsExtra from 'fs-extra';
+import os from 'os';
+
+const app = express();
+const PORT = 4006; // puerto de produccion
+
+app.use(express.static('views'));
+app.use(express.json());
+
+const upload = multer({ dest: 'uploads/' });
+let resultadosCache = [];
+
+// 📁 Logs: errores y actividad
+const logsDir = path.join(__dirname, 'logs');
+const errorLogPath = path.join(logsDir, 'error-log.txt');
+const appLogPath = path.join(logsDir, 'app-log.txt');
+
+// Crear carpeta y archivos de log si no existen
+fsExtra.ensureDirSync(logsDir);
+fsExtra.ensureFileSync(errorLogPath);
+fsExtra.ensureFileSync(appLogPath);
+
+// Redefinir console.log y console.warn para guardar también en archivo
+const originalLog = console.log;
+const originalWarn = console.warn;
+
+function timestamp() {
+  return new Date().toISOString();
+}
+
+console.log = function(...args) {
+  const mensaje = '[' + timestamp() + '] ' + args.join(' ') + '\n';
+  fs.appendFileSync(appLogPath, mensaje, 'utf8');
+  originalLog.apply(console, args);
+};
+
+console.warn = function(...args) {
+  const mensaje = '[' + timestamp() + '] WARN: ' + args.join(' ') + '\n';
+  fs.appendFileSync(appLogPath, mensaje, 'utf8');
+  originalWarn.apply(console, args);
+};
+
+function logError(mensaje) {
+  const linea = '[' + timestamp() + '] ERROR: ' + mensaje + '\n';
+  fs.appendFileSync(errorLogPath, linea, 'utf8');
+}
+
+// POST: procesar CSV
+app.post('/upload', upload.single('csvFile'), async (req, res) => {
+  const filePath = req.file.path;
+  const legajos = [];
+
+  try {
+    console.log('📥 Archivo CSV recibido:', req.file.originalname);
+
+    await new Promise((resolve, reject) => {
+      fs.createReadStream(filePath)
+        .pipe(csvParser({ separator: ';' }))
+        .on('data', (row) => {
+          if (row.credito) {
+            const credito = row.credito.trim();
+            console.log('➡️ Crédito leído:', credito);
+            legajos.push(credito);
+          }
+        })
+        .on('end', resolve)
+        .on('error', reject);
+    });
+
+    fs.unlinkSync(filePath);
+    console.log('🧹 Archivo temporal eliminado:', filePath);
+    console.log(`📊 Total de créditos leídos: ${legajos.length}`);
+
+    const carpetaBase = path.join(__dirname, 'documentos');
+    const archivosLocales = await fs.promises.readdir(carpetaBase);
+    const nombresLocales = archivosLocales.map(n => n.toLowerCase());
+
+    const resultados = legajos.map(legajo => {
+      const archivo1 = `AMFAYS_${legajo}.pdf`.toLowerCase();
+      const archivo2 = `AMFAYS_${legajo}_0.pdf`.toLowerCase();
+
+      const encontrado1 = nombresLocales.includes(archivo1);
+      const encontrado2 = nombresLocales.includes(archivo2);
+
+      console.log(`🔍 Legajo ${legajo}:`);
+      console.log(`   - ${archivo1}: ${encontrado1 ? '✔️' : '❌'}`);
+      console.log(`   - ${archivo2}: ${encontrado2 ? '✔️' : '❌'}`);
+
+      return {
+        legajo,
+        archivo1,
+        archivo1Encontrado: encontrado1,
+        archivo2,
+        archivo2Encontrado: encontrado2
+      };
+    });
+
+    resultadosCache = resultados;
+    res.json({ resultados });
+  } catch (error) {
+    console.error('❌ Error procesando upload:', error);
+    logError(`Error en /upload: ${error.stack || error.message}`);
+    res.status(500).send('Error interno del servidor');
+  }
+});
+
+// GET: Descargar reporte Excel
+app.get('/descargar-excel', async (req, res) => {
+  if (!resultadosCache.length) return res.status(400).send('No hay datos disponibles.');
+
+  const workbook = new ExcelJS.Workbook();
+  const worksheet = workbook.addWorksheet('Resultados');
+
+  worksheet.columns = [
+    { header: 'Préstamo', key: 'prestamo', width: 15 },
+    { header: 'Legajo', key: 'legajo', width: 20 },
+    { header: 'Documentación', key: 'documentacion', width: 25 },
+  ];
+
+  resultadosCache.forEach(r => {
+    worksheet.addRow({
+      prestamo: r.legajo,
+      legajo: r.archivo1Encontrado ? 'Sí' : 'No',
+      documentacion: r.archivo2Encontrado ? 'Sí' : 'No',
+    });
+  });
+
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', 'attachment; filename="reporte_resultados_ftp.xlsx"');
+  await workbook.xlsx.write(res);
+  res.end();
+});
+
+// GET: Generar ZIP desde carpeta local
+app.get('/descargar-archivos', async (req, res) => {
+  if (!resultadosCache.length) return res.status(400).send('Primero subí un CSV.');
+
+  const carpetaBase = path.join(__dirname, 'documentos');
+  const carpetaTemp = path.join(os.tmpdir(), 'archivos_locales');
+  await fsExtra.emptyDir(carpetaTemp);
+
+  for (const r of resultadosCache) {
+    const archivos = [];
+    if (r.archivo1Encontrado) archivos.push(r.archivo1);
+    if (r.archivo2Encontrado) archivos.push(r.archivo2);
+
+    for (const nombre of archivos) {
+      const origen = path.join(carpetaBase, nombre);
+      const destino = path.join(carpetaTemp, nombre);
+      try {
+        await fsExtra.copy(origen, destino);
+        console.log(`✅ Copiado: ${nombre}`);
+      } catch (err) {
+        console.warn(`❌ Error al copiar ${nombre}:`, err.message);
+        logError(`Error copiando ${nombre}: ${err.stack || err.message}`);
+      }
+    }
+  }
+
+  const zipPath = path.join(os.tmpdir(), 'resultado_local.zip');
+  const output = fs.createWriteStream(zipPath);
+  const archive = archiver('zip', { zlib: { level: 9 } });
+
+  output.on('close', async () => {
+    console.log(`📁 ZIP creado (${archive.pointer()} bytes)`);
+    res.download(zipPath, 'resultado_local.zip', async () => {
+      await fsExtra.remove(carpetaTemp);
+      await fsExtra.remove(zipPath);
+      console.log('🧹 Archivos temporales eliminados');
+    });
+  });
+
+  archive.on('error', err => {
+    console.error('❌ Error al crear ZIP:', err);
+    logError(`Error al crear ZIP: ${err.stack || err.message}`);
+    res.status(500).send('Error generando ZIP');
+  });
+
+  archive.pipe(output);
+  archive.directory(carpetaTemp, false);
+  archive.finalize();
+});
+
+app.listen(PORT, () => {
+  console.log(`🚀 Servidor corriendo en http://localhost:${PORT}`);
+});

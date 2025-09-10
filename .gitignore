@@ -1,0 +1,22 @@
+# Dependencias
+node_modules/
+
+# Archivos CSV generados o temporales
+*.csv
+
+# Carpeta con archivos subidos (uploads)
+uploads/
+
+# Logs y errores
+logs/
+errores/
+
+# Otros archivos temporales o carpetas que no quieras versionar
+daemon/
+
+# Archivos ZIP (si generas)
+*.zip
+
+# Archivos del sistema
+.DS_Store
+Thumbs.db
